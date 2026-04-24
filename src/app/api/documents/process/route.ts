@@ -1,0 +1,165 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { createServiceClient } from '@/lib/supabase'
+import { broadcastToGroups, pushMessage } from '@/lib/line'
+
+type TeacherRow = { id: string; name: string; line_user_id: string }
+type GroupRow = { group_id: string }
+type SettingRow = { value: string }
+
+async function uploadViaDriveGAS(
+  base64Data: string,
+  fileName: string,
+  mimeType = 'application/pdf'
+): Promise<string> {
+  const gasUrl = process.env.GAS_DRIVE_UPLOAD_URL
+  if (!gasUrl) throw new Error('GAS_DRIVE_UPLOAD_URL not configured')
+  const res = await fetch(gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      secret: process.env.GAS_SECRET_KEY,
+      action: 'uploadFile',
+      fileData: base64Data,
+      fileName,
+      mimeType,
+    }),
+  })
+  const json = await res.json()
+  if (!json.success) throw new Error(json.message || 'GAS upload failed')
+  return json.fileUrl as string
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const payload = await req.json()
+    const db = createServiceClient()
+
+    let fileUrl: string = payload.existingFileUrl || ''
+    let attachmentUrl: string = payload.existingAttachmentUrl || ''
+
+    if (payload.fileData) {
+      fileUrl = await uploadViaDriveGAS(
+        payload.fileData,
+        payload.fileName || `EDOC_${String(payload.docNo).replace('/', '_')}.pdf`
+      )
+    }
+
+    if (payload.attachmentData) {
+      attachmentUrl = await uploadViaDriveGAS(
+        payload.attachmentData,
+        payload.attachmentName || 'attachment',
+        payload.attachmentMimeType || 'application/octet-stream'
+      )
+    }
+
+    const statusMap: Record<string, string> = {
+      clerk: 'รอ ผอ. พิจารณา',
+      director: 'อนุมัติแล้ว (รอแจกจ่าย)',
+      distribute: 'แจกจ่ายแล้ว',
+    }
+    const status = statusMap[payload.action as string] || 'รอ ผอ. พิจารณา'
+    const targetString =
+      payload.targetTeachers?.length > 0 ? (payload.targetTeachers as string[]).join(',') : ''
+
+    if (payload.action === 'clerk' && !payload.docId) {
+      const newId = `DOC_${Date.now()}`
+      const { error } = await db.from('documents').insert({
+        id: newId,
+        doc_no: payload.docNo,
+        title: payload.title,
+        sender: payload.sender,
+        status,
+        file_url: fileUrl,
+        attachment_url: attachmentUrl,
+        note: payload.note || '',
+        target: targetString,
+        tracking_data: {},
+        urgent: payload.urgent || '',
+      })
+      if (error) throw new Error(error.message)
+    } else {
+      const updateData: Record<string, unknown> = {
+        status,
+        updated_at: new Date().toISOString(),
+      }
+      if (payload.title) updateData.title = payload.title
+      if (payload.note !== undefined) updateData.note = payload.note
+      if (fileUrl) updateData.file_url = fileUrl
+      if (attachmentUrl) updateData.attachment_url = attachmentUrl
+      if (targetString) updateData.target = targetString
+      if (payload.trackingData) updateData.tracking_data = JSON.parse(payload.trackingData as string)
+      if (payload.urgent !== undefined) updateData.urgent = payload.urgent
+
+      const { error } = await db.from('documents').update(updateData).eq('id', payload.docId)
+      if (error) throw new Error(error.message)
+    }
+
+    // Group IDs
+    const { data: groupsRaw } = await db
+      .from('line_groups')
+      .select('group_id')
+      .eq('status', 'active')
+    const groupIds = ((groupsRaw ?? []) as unknown as GroupRow[]).map(g => g.group_id)
+
+    // LINE notifications
+    if (payload.action === 'distribute') {
+      const urgentPrefix = payload.urgent ? '🔴 ด่วนมาก! ' : '🔔 '
+      let msg = `${urgentPrefix}มีเอกสารแจกจ่าย\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}\nหมายเหตุ: ${payload.note || '-'}`
+      if (fileUrl) msg += `\nเอกสาร: ${fileUrl}`
+      if (attachmentUrl) msg += `\nไฟล์แนบ: ${attachmentUrl}`
+      await broadcastToGroups(groupIds, msg)
+
+      // แจ้งส่วนตัวครูแต่ละคน
+      const isAll = (payload.targetTeachers as string[] | undefined)?.includes('all')
+      const { data: teachersRaw } = await db.from('teachers').select('id, name, line_user_id')
+      const teachers = ((teachersRaw ?? []) as unknown as TeacherRow[])
+      for (const t of teachers) {
+        if (!t.line_user_id) continue
+        if (!isAll && !(payload.targetTeachers as string[] | undefined)?.includes(t.id)) continue
+        await pushMessage(
+          t.line_user_id,
+          `📬 คุณได้รับเอกสารใหม่\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}\n${payload.urgent ? '⚠️ เอกสารด่วนมาก!\n' : ''}กรุณาเข้าระบบเพื่อดำเนินการ`
+        )
+      }
+    } else if (payload.action === 'clerk') {
+      await broadcastToGroups(
+        groupIds,
+        `⚠️ มีเอกสารรอ ผอ. พิจารณา\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}\nหมายเหตุ: ${payload.note || '-'}`
+      )
+      const { data: dirRaw } = await db
+        .from('settings')
+        .select('value')
+        .eq('key', 'DIRECTOR_LINE_USER_ID')
+        .single()
+      const dirSetting = dirRaw as unknown as SettingRow | null
+      if (dirSetting?.value) {
+        await pushMessage(
+          dirSetting.value,
+          `📋 (ถึง ผอ.) มีเอกสารรอพิจารณา\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}`
+        )
+      }
+    } else if (payload.action === 'director') {
+      await broadcastToGroups(
+        groupIds,
+        `✅ ผอ. อนุมัติเอกสารแล้ว\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}`
+      )
+      const { data: clerkRaw } = await db
+        .from('settings')
+        .select('value')
+        .eq('key', 'CLERK_LINE_USER_ID')
+        .single()
+      const clerkSetting = clerkRaw as unknown as SettingRow | null
+      if (clerkSetting?.value) {
+        await pushMessage(
+          clerkSetting.value,
+          `📋 ผอ. อนุมัติเอกสารแล้ว รอแจกจ่าย\nเลขรับ: ${payload.docNo}\nเรื่อง: ${payload.title}`
+        )
+      }
+    }
+
+    return NextResponse.json({ success: true, message: 'บันทึกสำเร็จ' })
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return NextResponse.json({ success: false, message: msg }, { status: 500 })
+  }
+}
